@@ -1,0 +1,22 @@
+# Credenciales y datos de usuario
+datos_portable/gcp-oauth.keys.json
+datos_portable/credentials.json
+datos_portable/organizador_config.json
+datos_portable/historial_limpieza.log
+datos_portable/ultimo_lote_undo.json
+gcp-oauth.keys.json
+credentials.json
+
+# Modelos y binarios locales
+modelos/*.gguf
+modelos/*.part
+motor/
+*.exe
+*.dll
+
+# Compilacion y cache de Python
+*.spec
+build/
+dist/
+__pycache__/
+*.py[cod]
