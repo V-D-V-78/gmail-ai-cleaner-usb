@@ -1,11 +1,11 @@
 @echo off
 setlocal EnableExtensions
-title Generador de Lanzador USB Autonomo (v15 Multiusuario)
+title Generador de Lanzador USB Autonomo (v16 Multiusuario)
 
 set "BASE_DIR=%~dp0"
 if "%BASE_DIR:~-1%"=="\" set "BASE_DIR=%BASE_DIR:~0,-1%"
-set "TEMP_PY=%TEMP%\lanzador_usb_autonomo_v15.py"
-set "WORK_DIR=%TEMP%\pyi_lanzador_v15_build"
+set "TEMP_PY=%TEMP%\lanzador_usb_autonomo_v16.py"
+set "WORK_DIR=%TEMP%\pyi_lanzador_v16_build"
 
 where python >nul 2>&1
 if errorlevel 1 (
@@ -25,7 +25,7 @@ if errorlevel 1 (
     )
 )
 
-python -c "import pathlib, sys; p = pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'); marker = '###PYTHON_PAYLOAD###\n'; pathlib.Path(sys.argv[2]).write_text(p.split(marker, 1)[1], encoding='utf-8')" "%~f0" "%TEMP_PY%"
+python -c "import pathlib, sys; p = pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'); m = '###' + 'PYTHON_PAYLOAD###\n'; pathlib.Path(sys.argv[2]).write_text(p.split(m, 1)[1], encoding='utf-8')" "%~f0" "%TEMP_PY%"
 if errorlevel 1 (
     echo [!] Error extrayendo el codigo del lanzador.
     pause
@@ -128,7 +128,7 @@ def copiar_dlls_vcruntime():
 
 def descargar_archivo(url, destino, lbl_estado):
     tmp = destino + ".part"
-    req = urllib.request.Request(url, headers={"User-Agent": "OrganizadorGmailUSB/15"})
+    req = urllib.request.Request(url, headers={"User-Agent": "OrganizadorGmailUSB/16"})
     with urllib.request.urlopen(req, timeout=60) as resp, open(tmp, "wb") as out:
         total = int(resp.headers.get("Content-Length") or 0)
         leido = 0
@@ -146,24 +146,45 @@ def descargar_archivo(url, destino, lbl_estado):
     os.replace(tmp, destino)
 
 
+def _buscar_zip_win_cpu(release_obj):
+    for asset in release_obj.get("assets", []):
+        if re.search(r"bin-win-cpu-x64\.zip$", asset.get("name", ""), re.IGNORECASE):
+            return asset.get("browser_download_url")
+    return None
+
+
 def asegurar_motor_llama(lbl_estado):
     exe_dest = os.path.join(MOTOR_DIR, "llama-server.exe")
     if os.path.exists(exe_dest):
         copiar_dlls_vcruntime()
         return
-    lbl_estado.config(text="Descargando motor llama-server.exe (ggml-org/llama.cpp)...")
+    lbl_estado.config(text="Buscando motor llama-server.exe (ggml-org/llama.cpp)...")
     lbl_estado.update_idletasks()
-    api_url = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
-    req = urllib.request.Request(api_url, headers={"User-Agent": "OrganizadorGmailUSB/15"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        release = json.loads(resp.read().decode("utf-8"))
-    zip_url = None
-    for asset in release.get("assets", []):
-        if re.search(r"bin-win-cpu-x64\.zip$", asset.get("name", ""), re.IGNORECASE):
-            zip_url = asset.get("browser_download_url")
-            break
+    headers = {"User-Agent": "OrganizadorGmailUSB/16"}
+
+    def _get_json(url):
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    latest = _get_json("https://api.github.com/repos/ggml-org/llama.cpp/releases/latest")
+    zip_url = _buscar_zip_win_cpu(latest)
+
     if not zip_url:
-        raise RuntimeError("No se encontro bin-win-cpu-x64.zip en la ultima release de llama.cpp.")
+        m_tag = re.search(r"/releases/tag/([A-Za-z0-9._-]+)", latest.get("body") or "")
+        if m_tag:
+            nightly = _get_json(f"https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/{m_tag.group(1)}")
+            zip_url = _buscar_zip_win_cpu(nightly)
+
+    if not zip_url:
+        for rel in _get_json("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15"):
+            zip_url = _buscar_zip_win_cpu(rel)
+            if zip_url:
+                break
+
+    if not zip_url:
+        raise RuntimeError("No se encontro bin-win-cpu-x64.zip en las releases recientes de llama.cpp.")
+
     zip_path = os.path.join(MOTOR_DIR, "llama_cpu.zip")
     descargar_archivo(zip_url, zip_path, lbl_estado)
     with zipfile.ZipFile(zip_path, "r") as zf:
@@ -187,6 +208,18 @@ def asegurar_modelos_gguf(lbl_estado):
             descargar_archivo(url, destino, lbl_estado)
 
 
+def _tiene_pyinstaller():
+    if not shutil.which("python"):
+        return False
+    res = subprocess.run(
+        ["python", "-m", "PyInstaller", "--version"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=0x08000000 if os.name == "nt" else 0,
+    )
+    return res.returncode == 0
+
+
 def compilar_principal_si_falta(script_pyw, lbl_estado):
     if not script_pyw:
         return None
@@ -194,10 +227,10 @@ def compilar_principal_si_falta(script_pyw, lbl_estado):
     exe_principal = os.path.join(APP_DIR, base_sin_ext + ".exe")
     if os.path.exists(exe_principal):
         return exe_principal
-    if shutil.which("pyinstaller") or shutil.which("python"):
+    if _tiene_pyinstaller():
         lbl_estado.config(text=f"Compilando {base_sin_ext}.exe...")
         lbl_estado.update_idletasks()
-        work = os.path.join(os.environ.get("TEMP", APP_DIR), "pyi_principal_v15")
+        work = os.path.join(os.environ.get("TEMP", APP_DIR), "pyi_principal_v16")
         spec = os.environ.get("TEMP", APP_DIR)
         cmd = [
             "python", "-m", "PyInstaller", "--onefile", "--noconsole",
@@ -216,7 +249,7 @@ def compilar_principal_si_falta(script_pyw, lbl_estado):
 
 def main():
     root = tk.Tk()
-    root.title("Preparando USB Autónomo (v15)")
+    root.title("Preparando USB Autónomo (v16)")
     root.geometry("490x120")
     root.resizable(False, False)
     frame = ttk.Frame(root, padding=16)
@@ -245,7 +278,7 @@ def main():
         else:
             messagebox.showerror(
                 "Archivo no encontrado",
-                "No se encontró organizador_gmail_autonomo-v15-usb.pyw ni su .exe en la carpeta del USB."
+                "No se encontró organizador_gmail_autonomo-v16-usb.pyw (ni versión anterior) ni su .exe en la carpeta del USB."
             )
     except Exception as e:
         root.destroy()

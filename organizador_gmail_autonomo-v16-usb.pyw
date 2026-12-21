@@ -76,6 +76,7 @@ if os.path.exists(CONFIG_PATH):
         pass
 
 ARCHIVAR = ["INBOX", "CATEGORY_UPDATES", "CATEGORY_SOCIAL", "CATEGORY_PROMOTIONS", "CATEGORY_FORUMS"]
+DESTINOS_RESERVADOS = {"trash", "spam", "inbox", "sent", "draft", "papelera"}
 PALABRAS_NO_APTAS = (
     "vision", "vl", "audio", "ocr", "coder", "math", "sql",
     "embed", "rerank", "whisper", "tts", "mmproj"
@@ -88,8 +89,13 @@ def borrar_seguro_archivo(ruta):
         if os.path.exists(ruta) and os.path.isfile(ruta):
             tam = os.path.getsize(ruta)
             if tam > 0:
+                bloque = b"\x00" * 65536
+                restante = tam
                 with open(ruta, "r+b") as f:
-                    f.write(b"\x00" * tam)
+                    while restante > 0:
+                        n = min(restante, len(bloque))
+                        f.write(bloque[:n])
+                        restante -= n
                     f.flush()
                     os.fsync(f.fileno())
             os.remove(ruta)
@@ -108,6 +114,17 @@ def guardar_config():
             json.dump(CFG, f, indent=2, ensure_ascii=False)
     except Exception:
         pass
+
+
+def ejecutar_batch_con_reintento(batch, intentos=3):
+    for n in range(intentos):
+        try:
+            batch.execute()
+            return
+        except Exception:
+            if n == intentos - 1:
+                raise
+            time.sleep(1.5 * (2 ** n))
 
 
 def puerto_libre(puerto):
@@ -249,8 +266,22 @@ class DialogoCarpetasNuevas(tk.Toplevel):
             wraplength=605
         ).pack(anchor="w", pady=(0, 8))
 
-        lienzo = ttk.Frame(cont)
-        lienzo.pack(fill=tk.BOTH, expand=True)
+        contenedor_scroll = ttk.Frame(cont)
+        contenedor_scroll.pack(fill=tk.BOTH, expand=True)
+
+        canvas = tk.Canvas(contenedor_scroll, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(contenedor_scroll, orient="vertical", command=canvas.yview)
+        lienzo = ttk.Frame(canvas)
+
+        lienzo.bind(
+            "<Configure>",
+            lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
+        )
+        canvas.create_window((0, 0), window=lienzo, anchor="nw", width=590)
+        canvas.configure(yscrollcommand=scrollbar.set)
+
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
 
         opciones_destino = ["(Dejar en Inbox si no se crea)"] + list(existentes)
         for nombre, ejemplos in propuestas.items():
@@ -259,7 +290,7 @@ class DialogoCarpetasNuevas(tk.Toplevel):
 
             muestra = "; ".join(ejemplos[:2])
             if muestra:
-                ttk.Label(fila, text=f"Ejemplo: {muestra}", foreground="#495057", wraplength=580).pack(anchor="w", pady=(0, 4))
+                ttk.Label(fila, text=f"Ejemplo: {muestra}", foreground="#495057", wraplength=565).pack(anchor="w", pady=(0, 4))
 
             sub = ttk.Frame(fila)
             sub.pack(fill=tk.X)
@@ -374,7 +405,8 @@ class AppOrganizadorGmailUSB:
 
         botones = ttk.Frame(frame)
         botones.pack(fill=tk.X)
-        ttk.Button(botones, text="Reglas y filtros", command=self.abrir_reglas).pack(side=tk.LEFT)
+        self.btn_reglas = ttk.Button(botones, text="Reglas y filtros", command=self.abrir_reglas)
+        self.btn_reglas.pack(side=tk.LEFT)
         self.btn_undo = ttk.Button(botones, text="Deshacer última", command=self.deshacer_async, state="disabled")
         self.btn_undo.pack(side=tk.LEFT, padx=(6, 0))
         ttk.Button(botones, text="Cerrar y expulsar USB seguro", command=self.cerrar_seguro).pack(side=tk.RIGHT, padx=(6, 0))
@@ -455,14 +487,22 @@ class AppOrganizadorGmailUSB:
 
     def detener_llama(self):
         if self.proc_llama and self.proc_llama.poll() is None:
+            pid = self.proc_llama.pid
             try:
                 self.proc_llama.terminate()
                 self.proc_llama.wait(timeout=8)
             except Exception:
-                try:
-                    self.proc_llama.kill()
-                except Exception:
-                    pass
+                if os.name == "nt":
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL
+                    )
+                else:
+                    try:
+                        self.proc_llama.kill()
+                    except Exception:
+                        pass
         self.proc_llama = None
         self.modelo_cargado = None
         self.root.after(0, lambda: self.lbl_ia.config(text="● Motor detenido", foreground="#6c757d"))
@@ -565,6 +605,7 @@ class AppOrganizadorGmailUSB:
 
     def iniciar_async(self):
         self.btn_iniciar.config(state="disabled")
+        self.btn_reglas.config(state="disabled")
         threading.Thread(target=self.ejecutar_limpieza, daemon=True).start()
 
     def deshacer_async(self):
@@ -690,6 +731,35 @@ class AppOrganizadorGmailUSB:
                         break
                 return ids
 
+            lista_blanca = [x.lower() for x in CFG.get("lista_blanca", []) if x.strip()]
+
+            def filtrar_lista_blanca(ids_candidatos):
+                if not ids_candidatos or not lista_blanca:
+                    return ids_candidatos
+                permitidos = []
+                for idx in range(0, len(ids_candidatos), 100):
+                    bloque_lb = ids_candidatos[idx:idx + 100]
+                    batch_lb = srv.new_batch_http_request()
+                    remitentes = {}
+
+                    def _cb_lb(req_id, resp, exc, rm=remitentes):
+                        if exc is None and resp:
+                            hdrs = resp.get("payload", {}).get("headers", [])
+                            rm[req_id] = next((h["value"] for h in hdrs if h["name"].lower() == "from"), "").lower()
+
+                    for mid in bloque_lb:
+                        batch_lb.add(
+                            srv.users().messages().get(userId="me", id=mid, format="metadata", metadataHeaders=["From"]),
+                            request_id=mid,
+                            callback=_cb_lb
+                        )
+                    ejecutar_batch_con_reintento(batch_lb)
+                    for mid in bloque_lb:
+                        rem = remitentes.get(mid, "")
+                        if not any(p in rem for p in lista_blanca):
+                            permitidos.append(mid)
+                return permitidos
+
             lid_rev, _ = crear_o_obtener_etiqueta(etq_rev, oculta=True)
             carp_docs_cfg = CFG.get("carpeta_adjuntos", "pdf,doc")
             carp_docs_dest = alias_map.get(carp_docs_cfg.lower(), carp_docs_cfg)
@@ -699,9 +769,8 @@ class AppOrganizadorGmailUSB:
             for q, titulo in [
                 ("category:promotions", "Promociones -> Papelera"),
                 ("in:spam", "Spam -> Papelera"),
-                ("(from:onlyfans OR MyFreeCams OR Chaturbate)", "Adultos -> Papelera"),
             ]:
-                ids = obtener_ids(q)
+                ids = filtrar_lista_blanca(obtener_ids(q))
                 for i in range(0, len(ids), 500):
                     aplicar_modificacion(ids[i:i + 500], ["TRASH"], [])
                 self.log(f"--- {titulo}: {len(ids)} correos ---")
@@ -719,7 +788,7 @@ class AppOrganizadorGmailUSB:
 
                 for mid in bloque:
                     batch.add(srv.users().messages().get(userId="me", id=mid, format="minimal"), request_id=mid, callback=_cb)
-                batch.execute()
+                ejecutar_batch_con_reintento(batch)
                 for mid in bloque:
                     if not lid_docs_existente or lid_docs_existente not in estado.get(mid, []):
                         ids_adj_nuevos.append(mid)
@@ -730,7 +799,7 @@ class AppOrganizadorGmailUSB:
             if ids_adj_nuevos:
                 if lid_docs_existente:
                     for i in range(0, len(ids_adj_nuevos), 500):
-                        aplicar_modificacion(ids_adj_nuevos[i:i + 500], [lid_docs_existente], ARCHIVAR)
+                        aplicar_modificacion(ids_adj_nuevos[i:i + 500], [lid_docs_existente, lid_rev], ARCHIVAR)
                     self.log(f"--- Adjuntos -> {lbl_nombres[carp_docs_dest.lower()]}: {len(ids_adj_nuevos)} correos ---")
                 else:
                     pendientes_crear[carp_docs_dest].extend(ids_adj_nuevos)
@@ -744,7 +813,6 @@ class AppOrganizadorGmailUSB:
 
             tam_lote = max(1, int(CFG.get("tamano_lote", 5)))
             reglas_fijas = CFG.get("reglas_fijas", {})
-            lista_blanca = CFG.get("lista_blanca", [])
             existentes_txt = ", ".join(catalogo_existente) if catalogo_existente else "(ninguna todavía)"
             sugeridas_txt = ", ".join(sugeridas_nuevas)
 
@@ -770,7 +838,7 @@ class AppOrganizadorGmailUSB:
                         request_id=mid,
                         callback=_cb_meta
                     )
-                batch.execute()
+                ejecutar_batch_con_reintento(batch)
                 lote = [mapa_resp[mid] for mid in bloque if mid in mapa_resp]
 
                 por_ia = []
@@ -833,7 +901,7 @@ class AppOrganizadorGmailUSB:
                         elif acc_txt.startswith("MOVER:"):
                             carp = acc_txt.partition(":")[2].strip()
                             res_alias = alias_map.get(carp.lower(), carp)
-                            if not res_alias:
+                            if not res_alias or res_alias.lower() in DESTINOS_RESERVADOS or any(ch in res_alias for ch in "\r\n"):
                                 inbox.append(item["id"])
                             elif res_alias.lower() in lbl_ids:
                                 movs_existentes[lbl_nombres[res_alias.lower()]].append(item["id"])
@@ -852,7 +920,7 @@ class AppOrganizadorGmailUSB:
                     self.log(f"[Papelera] {len(papelera)} correos")
                 for carp, mids in movs_existentes.items():
                     lid, nom = crear_o_obtener_etiqueta(carp)
-                    aplicar_modificacion(mids, [lid], ARCHIVAR)
+                    aplicar_modificacion(mids, [lid, lid_rev], ARCHIVAR)
                     self.log(f"[Archivado -> {nom}] {len(mids)} correos")
                 if inbox:
                     aplicar_modificacion(inbox, ["INBOX", lid_rev], ["CATEGORY_UPDATES"])
@@ -876,7 +944,7 @@ class AppOrganizadorGmailUSB:
                     accion, destino = decisiones_usuario.get(carp, ("OMITIR", None))
                     if accion in ("CREAR", "MAPEAR") and destino:
                         lid, nom = crear_o_obtener_etiqueta(destino)
-                        aplicar_modificacion(mids, [lid], ARCHIVAR)
+                        aplicar_modificacion(mids, [lid, lid_rev], ARCHIVAR)
                         if accion == "MAPEAR" and recordar and carp.lower() != nom.lower():
                             CFG.setdefault("alias", {})[carp.lower()] = nom
                             hubo_alias_nuevo = True
@@ -904,6 +972,7 @@ class AppOrganizadorGmailUSB:
             if reanalizar:
                 self.root.after(0, lambda: self.var_reanalizar.set(False))
             self.root.after(0, lambda: self.btn_iniciar.config(state="normal"))
+            self.root.after(0, lambda: self.btn_reglas.config(state="normal"))
 
     def cerrar_seguro(self):
         self.detener_llama()
