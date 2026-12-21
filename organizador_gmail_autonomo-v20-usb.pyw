@@ -4,7 +4,6 @@ import sys
 import json
 import time
 import socket
-import shutil
 import threading
 import subprocess
 import urllib.request
@@ -145,6 +144,100 @@ def ejecutar_con_cuota(fn, log_fn=None, reintentos=4):
             time.sleep(espera)
 
 
+def construir_client_config_desde_par(client_id, client_secret):
+    return {
+        "installed": {
+            "client_id": client_id.strip(),
+            "client_secret": client_secret.strip(),
+            "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+            "token_uri": "https://oauth2.googleapis.com/token",
+            "auth_provider_x509_cert_url": "https://www.googleapis.com/oauth2/v1/certs",
+            "redirect_uris": ["http://localhost"],
+        }
+    }
+
+
+class DialogoOAuthRAM(tk.Toplevel):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.title("Credenciales OAuth en memoria RAM")
+        self.geometry("540x290")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+        self.client_config = None
+
+        cont = ttk.Frame(self, padding=14)
+        cont.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(
+            cont,
+            text=(
+                "Las credenciales se cargan solo en memoria RAM y nunca se escriben en el USB.\n"
+                "Pega tu client_id y client_secret o carga tu archivo JSON desde fuera del pendrive:"
+            ),
+            wraplength=505,
+        ).pack(anchor="w", pady=(0, 10))
+
+        campos = ttk.Frame(cont)
+        campos.pack(fill=tk.X)
+
+        ttk.Label(campos, text="client_id:").grid(row=0, column=0, sticky="w", pady=4, padx=(0, 8))
+        self.var_cid = tk.StringVar()
+        ttk.Entry(campos, textvariable=self.var_cid, width=54).grid(row=0, column=1, sticky="ew", pady=4)
+
+        ttk.Label(campos, text="client_secret:").grid(row=1, column=0, sticky="w", pady=4, padx=(0, 8))
+        self.var_csec = tk.StringVar()
+        ttk.Entry(campos, textvariable=self.var_csec, width=54, show="*").grid(row=1, column=1, sticky="ew", pady=4)
+
+        campos.columnconfigure(1, weight=1)
+
+        botones = ttk.Frame(cont)
+        botones.pack(fill=tk.X, pady=(16, 0))
+
+        ttk.Button(botones, text="Cargar desde archivo JSON...", command=self._cargar_json).pack(side=tk.LEFT)
+        ttk.Button(botones, text="Cancelar", command=self.destroy).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(botones, text="Continuar en RAM", command=self._aceptar_par).pack(side=tk.RIGHT)
+
+        self.wait_window(self)
+
+    def _cargar_json(self):
+        ruta = filedialog.askopenfilename(
+            parent=self,
+            title="Selecciona tu gcp-oauth.keys.json (se leera solo en RAM, sin copiarse al USB)",
+            filetypes=[("JSON de OAuth", "*.json"), ("Todos los archivos", "*.*")],
+        )
+        if not ruta:
+            return
+        try:
+            with open(ruta, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict) or ("installed" not in data and "web" not in data):
+                messagebox.showerror(
+                    "JSON no valido",
+                    "El archivo seleccionado no contiene una configuracion OAuth de escritorio ('installed').",
+                    parent=self,
+                )
+                return
+            self.client_config = data
+            self.destroy()
+        except Exception as e:
+            messagebox.showerror("Error leyendo JSON", str(e), parent=self)
+
+    def _aceptar_par(self):
+        cid = self.var_cid.get().strip()
+        csec = self.var_csec.get().strip()
+        if not cid or not csec:
+            messagebox.showwarning(
+                "Datos incompletos",
+                "Introduce tanto client_id como client_secret, o pulsa 'Cargar desde archivo JSON...'.",
+                parent=self,
+            )
+            return
+        self.client_config = construir_client_config_desde_par(cid, csec)
+        self.destroy()
+
+
 class DialogoCarpetasNuevas(tk.Toplevel):
     def __init__(self, parent, propuestas, ejemplos, carpetas_existentes):
         super().__init__(parent)
@@ -261,12 +354,13 @@ class VentanaReglas(tk.Toplevel):
 class OrganizadorGmailApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("Organizador de Gmail Autonomo (v19 Multiusuario)")
+        self.root.title("Organizador de Gmail Autonomo (v20 Multiusuario)")
         self.root.geometry("820x580")
 
         self.proc_llama = None
         self.modelo_cargado = None
         self.puerto_llama = None
+        self.client_config_ram = None
         self.pila_undo_ram = []
         self.ejecutando = False
         self.registro_ram = []
@@ -343,23 +437,34 @@ class OrganizadorGmailApp:
         self.root.clipboard_clear()
         self.root.clipboard_append(texto)
 
-    def asegurar_keys_oauth_interactivo(self):
-        if os.path.exists(KEYS_OAUTH_PATH):
-            return KEYS_OAUTH_PATH
-        ruta = filedialog.askopenfilename(
-            title="Selecciona tu gcp-oauth.keys.json (se borrara de forma segura al cerrar)",
-            filetypes=[("JSON de OAuth", "*.json"), ("Todos los archivos", "*.*")],
-        )
-        if not ruta:
-            raise RuntimeError("No se selecciono ningun archivo gcp-oauth.keys.json.")
-        shutil.copy2(ruta, KEYS_OAUTH_PATH)
-        self.log("Claves OAuth copiadas temporalmente en datos_portable (se eliminaran al cerrar).")
-        return KEYS_OAUTH_PATH
+    def obtener_client_config_ram(self):
+        if self.client_config_ram is not None:
+            return self.client_config_ram
+        resultado = {}
+        ev = threading.Event()
+
+        def _pedir():
+            dlg = DialogoOAuthRAM(self.root)
+            resultado["cfg"] = dlg.client_config
+            ev.set()
+
+        if threading.current_thread() is threading.main_thread():
+            _pedir()
+        else:
+            self.root.after(0, _pedir)
+            ev.wait()
+
+        cfg = resultado.get("cfg")
+        if not cfg:
+            raise RuntimeError("No se proporcionaron credenciales OAuth en memoria RAM.")
+        self.client_config_ram = cfg
+        self.log("Credenciales OAuth cargadas solo en memoria RAM (sin escribir archivos en el USB).")
+        return cfg
 
     def autenticar_gmail_ram(self):
-        keys_path = self.asegurar_keys_oauth_interactivo()
+        client_config = self.obtener_client_config_ram()
         self.log("Iniciando autenticacion OAuth en memoria RAM...")
-        flow = InstalledAppFlow.from_client_secrets_file(keys_path, SCOPES)
+        flow = InstalledAppFlow.from_client_config(client_config, SCOPES)
         creds = flow.run_local_server(port=0)
         return build("gmail", "v1", credentials=creds, cache_discovery=False)
 
@@ -705,6 +810,7 @@ class OrganizadorGmailApp:
 
     def cerrar_seguro(self):
         self.detener_llama()
+        self.client_config_ram = None
         self.pila_undo_ram.clear()
         self.registro_ram.clear()
         for ruta in (KEYS_OAUTH_PATH, CREDS_TEMP_PATH, UNDO_TEMP_PATH):
